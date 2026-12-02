@@ -2854,7 +2854,101 @@ const PORTE_NOMES = { P: 'Loja P', M: 'Loja M', G: 'Loja G', V: 'Virtual' };
 function getPorte(nf) { return PORTE_PADRAO; } // Regional Campo Bom: todas as lojas = P para efeito de premiação
 function setPorte(nf, v) { try { localStorage.setItem(PORTE_KEY + nf, v); } catch (e) {} }
 
-const PREMIO_CDC     = { P: 400, M: 600, G: 800,  V: 400 };   // Pula pra 15 CDC (100% venda CDC, gatilho FPP loja)
+const PREMIO_CDC     = { P: 400, M: 600, G: 800,  V: 400 };   // Pula pra 15 CDC (meta desafio CDC da loja + FPP loja 100%)
+
+// ==========================================
+// 🚀 PULA PRA 15 CDC — GERENTE
+// Mesma regra do vendedor, só que somando a LOJA inteira:
+//   IPP CDC da loja = venda CDC da loja ÷ (venda + serviços da loja)
+//   paga se IPP CDC ≥ % META da loja (aba pula15)  E  FPP da loja ≥ 100%
+// Os números vêm do Apps Script do painel dos VENDEDORES (abas pula15, cdc, venda e dados vendedores).
+// Se a aba pula15 trouxer uma coluna "% REAL" (ou "IPP CDC"), ela é usada no lugar da soma.
+// ==========================================
+const URL_PULA15 = 'https://script.google.com/macros/s/AKfycbxasvW96yOzghTgnmfvRTmpF5IL6_467ePWcFM9l5FpFw24YfWV3Xyu8HngBGHTrvNq/exec';
+const PULA15_CACHE = 'pula15_loja_v1';
+let PULA15_LOJA = {};
+function montarPula15Loja(json) {
+    const N = v => String(v || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+    const K = v => String(v || '').replace(/\D/g, '');
+    const num = v => {
+        if (v === null || v === undefined) return 0;
+        if (typeof v === 'number') return isFinite(v) ? v : 0;
+        let t = String(v).trim();
+        if (!t || t === '-' || t.startsWith('#')) return 0;
+        const pc = t.includes('%');
+        t = t.replace(/R\$|%|\s/g, '');
+        if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+        else if ((t.match(/\./g) || []).length > 1) t = t.replace(/\./g, '');
+        const n = parseFloat(t);
+        return !isFinite(n) ? 0 : (pc ? n / 100 : n);
+    };
+    const tab = l => {
+        if (!Array.isArray(l) || l.length < 2) return [];
+        const cab = l[0].map(N);
+        return l.slice(1).filter(x => x && x.some(c => String(c).trim() !== '')).map(x => { const o = {}; cab.forEach((h, i) => { if (h && o[h] === undefined) o[h] = x[i]; }); return o; });
+    };
+    const col = (o, ...ns) => { for (const n of ns) { const k = N(n); if (o[k] !== undefined) return o[k]; } return undefined; };
+
+    const cad = tab(json.dados_vendedores), venda = tab(json.venda);
+    const cdc = tab(json.cdc || json.venda_cdc || json.vendacdc || []), p15 = tab(json.pula15 || []);
+    const filialDoCdi = {};
+    cad.forEach(o => { const c = K(col(o, 'ID', 'CDI')), f = K(col(o, 'FILIAL')); if (c && f && !filialDoCdi[c]) filialDoCdi[c] = f; });
+    const filial = o => K(col(o, 'FILIAL')) || filialDoCdi[K(col(o, 'CDI', 'ID'))] || '';
+    const m = {};
+    const loja = f => (m[f] = m[f] || { meta: 0, vendaCdc: 0, base: 0, real: 0, realAba: null });
+
+    p15.forEach(o => {
+        const f = K(col(o, 'FILIAL')); if (!f) return;
+        const l = loja(f);
+        l.meta = num(col(o, '% META', 'META', '% META DESAFIO'));
+        const r = col(o, '% REAL', '% REALIZADO', 'IPP CDC', '% IPP CDC', '% ATUAL', '% PART CDC');
+        if (r !== undefined && String(r).trim() !== '') l.realAba = num(r);
+    });
+    // 1 linha por CDI (igual ao painel do vendedor)
+    const vistoV = new Set();
+    venda.forEach(o => {
+        const c = K(col(o, 'CDI', 'ID'));
+        if (c) { if (vistoV.has(c)) return; vistoV.add(c); }
+        const f = filial(o); if (!f) return;
+        const l = loja(f);
+        l.base += num(col(o, 'VENDA')) + num(col(o, 'SERVIÇOS', 'SERVICOS'));
+        if (!cdc.length) l.vendaCdc += num(col(o, 'VENDA CDC', 'REAL CDC'));
+    });
+    const vistoC = new Set();
+    cdc.forEach(o => {
+        const c = K(col(o, 'CDI', 'ID'));
+        if (c) { if (vistoC.has(c)) return; vistoC.add(c); }
+        const f = filial(o); if (!f) return;
+        loja(f).vendaCdc += num(col(o, 'VENDA CDC', 'REAL CDC', 'REALIZADO', 'VENDA'));
+    });
+    Object.values(m).forEach(l => { l.real = l.realAba !== null ? l.realAba : (l.base > 0 ? l.vendaCdc / l.base : 0); });
+    return m;
+}
+function aplicarPula15() {
+    if (!Array.isArray(listaCompletaFiliais) || !listaCompletaFiliais.length) return;
+    listaCompletaFiliais.forEach(f => { f.pula15 = PULA15_LOJA[limparChave(f.numFilial)] || null; });
+    try {
+        if (filialGanhoAberta && document.getElementById('tela-detalhe-ganho').style.display === 'block') abrirDetalheGanho(filialGanhoAberta, false);
+        if (simulNfAberta && document.getElementById('tela-detalhe-simul').style.display === 'block') {
+            const f = listaCompletaFiliais.find(x => x.numFilial === simulNfAberta), cd = document.getElementById('cardDetalheSimulador');
+            if (f && cd) { cd.innerHTML = obterHtmlCardSimulador(f); iniciarAnimacoes(cd, false); animarAneisEBarras(cd); }
+        }
+        if (document.getElementById('tela-comparativo-simul').style.display === 'block' && document.getElementById('comp-loja-1').value && document.getElementById('comp-loja-2').value && document.getElementById('container-comparativo-cards').innerHTML.trim()) gerarComparativo();
+    } catch (e) {}
+}
+async function carregarPula15(t = 3) {
+    try {
+        const rs = await fetch(URL_PULA15 + '?t=' + Date.now());
+        const json = JSON.parse(await rs.text());
+        if (json.erro) throw new Error(json.erro);
+        PULA15_LOJA = montarPula15Loja(json);
+        try { localStorage.setItem(PULA15_CACHE, JSON.stringify(PULA15_LOJA)); } catch (e) {}
+        aplicarPula15();
+    } catch (e) {
+        if (t > 1) setTimeout(() => carregarPula15(t - 1), 4000);
+    }
+}
+try { PULA15_LOJA = JSON.parse(localStorage.getItem(PULA15_CACHE) || '{}') || {}; } catch (e) { PULA15_LOJA = {}; }
 const PREMIO_3P      = { P: 600, M: 800, G: 1000, V: 600 };   // Marketplace 3P (gatilho 100% 1P)
 const PREMIO_DIGITAL = { P: 300, M: 400, G: 500,  V: 300 };   // 100% Plano Controle + 100% Lu Conecta
 const NSL_PTS_MAX = 35 * 1.25 + 10 * 1.25 + 15 * 1.25 + 10 * 1.25 + 20 * 1.25 + 10 * 1.20; // 124,5
@@ -3504,8 +3598,12 @@ function calcularSimulacao(f) {
     else if (pCartao >= 105) { pC = baseCartao; txtC = '✅ 105% (1X)'; }
 
     // ---------- PULA PRA 15 CDC ----------
-    const bCdc = pCdc >= 100 && f.fppElegivel;
+    // IPP CDC da loja (venda CDC ÷ venda + serviços) ≥ % META da aba pula15  +  FPP da loja 100%
+    const p15 = f.pula15 && f.pula15.meta > 0 ? f.pula15 : null;
+    const p15Desafio = !!(p15 && p15.real >= p15.meta - 0.00005);
+    const bCdc = p15Desafio && f.fppElegivel;
     const pCdcPremio = bCdc ? PREMIO_CDC[porte] : 0;
+    const p15Pct = v => ((Number(v) || 0) * 100).toFixed(2).replace('.', ',') + '%';
 
     // ---------- SERVIÇOS DIGITAIS ----------
     const bD = pc(f.conecta) >= 100 && pc(f.plano) >= 100;
@@ -3530,7 +3628,7 @@ function calcularSimulacao(f) {
         { id: 'nsl', ico: '🎯', nome: 'Prêmio NSL', regra: `6 metas no teto (124,5 pts × R$ ${moeda(vB)})`, atual: sNsl, max: nslMax },
         { id: 'p10', ico: '🚀', nome: 'Pula pra 10 Triplicadinha', regra: `110% Pula 10 = 3 × R$ ${moeda(basePulaMax)}`, atual: pP10, max: basePulaMax * 3 },
         { id: 'cartao', ico: '💳', nome: 'Cartão Luiza + Dobradinha', regra: `115% cartão = 2 × R$ ${moeda(baseCartaoMax)}`, atual: pC, max: baseCartaoMax * 2 },
-        { id: 'cdc', ico: '🏦', nome: 'Pula pra 15 CDC', regra: `100% venda CDC + FPP`, atual: pCdcPremio, max: PREMIO_CDC[porte] },
+        { id: 'cdc', ico: '🏦', nome: 'Pula pra 15 CDC', regra: p15 ? `IPP CDC da loja ≥ ${p15Pct(p15.meta)} (hoje ${p15Pct(p15.real)}) + FPP loja` : 'Meta desafio CDC da loja (aba pula15) + FPP loja', atual: pCdcPremio, max: PREMIO_CDC[porte], semDado: !p15 },
         { id: '3p', ico: '🛒', nome: 'Marketplace 3P', regra: `100% 3P + 100% 1P`, atual: pM, max: PREMIO_3P[porte] },
         { id: 'dig', ico: '📱', nome: 'Serviços Digitais', regra: `100% Plano + 100% Conecta`, atual: pD, max: PREMIO_DIGITAL[porte] },
         { id: 'pmt', ico: '📅', nome: 'PMT Premiada', regra: sal > 0 ? `${rP.total} dias × 3% de R$ ${moeda(sal)}` : `${rP.total} dias × 3% do salário (informe o salário)`, atual: pPmt, max: pPmtMax, precisaSalario: !(sal > 0) }
@@ -3545,7 +3643,7 @@ function calcularSimulacao(f) {
         totalPontosNsl: tPts, valorBase: vB, salarioNsl: sNsl, nslMax,
         perdaVendasNSL: (35 * 1.25 - pv) * mult, perdaRemotaNSL: (10 * 1.25 - pr) * mult, perdaIppNSL: (15 * 1.25 - pi) * mult,
         perdaCobrancaNSL: (10 * 1.25 - pcb) * mult, perdaPula10NSL: (20 * 1.25 - pp) * mult, perdaNpsNSL: (10 * 1.20 - pn) * mult,
-        bateuCartao: pCartao >= 105, txtCartao: txtC, bateuServDigital: bD, bateuVenda: bV, bateu3P: b3, bateuCdc: bCdc,
+        bateuCartao: pCartao >= 105, txtCartao: txtC, bateuServDigital: bD, bateuVenda: bV, bateu3P: b3, bateuCdc: bCdc, p15, p15Desafio,
         premioCartao: pC, premioDigital: pD, premioMarketplace: pM, premioPula10: pP10, premioCdc: pCdcPremio, premioPmt: pPmt,
         txtPula10: txtP10, corPula10: corP10, fatProj,
         pmt: rP, pmtHab, pmtDia, salarioFixo: sal, pPmtPossivel,
@@ -3634,7 +3732,7 @@ function obterHtmlCardSimulador(f) {
             </div>
         </div>
         ${blocoPremio('CARTÃO LUIZA + DOBRADINHA', s.bateuCartao, 'GATILHO 105% · DOBRA EM 115%', s.txtCartao, s.txtCartao, s.premioCartao, 'Ating. ' + fP(f.cartao) + ' · faixa R$ ' + moeda(faixaCartao(s.fatProj)))}
-        ${blocoPremio('PULA PRA 15 CDC', s.bateuCdc, '100% VENDA CDC + FPP', '✅ OK', '❌ PERDIDO', s.premioCdc, 'CDC ' + fP(f.cdc) + ' · FPP ' + (f.fppElegivel ? 'OK' : 'NOK'))}
+        ${blocoPremio('PULA PRA 15 CDC', s.bateuCdc, 'META DESAFIO CDC DA LOJA + FPP', '✅ OK', s.p15 ? '❌ PERDIDO' : '⏳ AGUARDANDO', s.premioCdc, s.p15 ? 'IPP CDC ' + (s.p15.real * 100).toFixed(2).replace('.', ',') + '% de ' + (s.p15.meta * 100).toFixed(2).replace('.', ',') + '% ' + (s.p15Desafio ? '✅' : '❌') + ' · FPP ' + (f.fppElegivel ? 'OK ✅' : 'NOK ❌') : 'Meta desafio da loja ainda não está na aba pula15')}
         ${blocoPremio('SERVIÇOS DIGITAIS', s.bateuServDigital, 'CONECTA + PLANO 100%', '✅ OK', '❌ PERDIDO', s.premioDigital, 'Conecta ' + fP(f.conecta) + ' · Plano ' + fP(f.plano))}
         ${blocoPremio('MARKETPLACE 3P', mOk, '3P + 1P >= 100%', '✅ OK', '❌ NOK', s.premioMarketplace, '3P ' + fP(f.venda3p) + ' · 1P ' + fP(f.vendas))}
 
@@ -4300,7 +4398,7 @@ function renderizarTela(js) {
             numFilial: nf, cidade: cd, gerente: iG.nome, foto: iG.foto, nps: np, 
             vendas: vVendas, crescimento: l[4], servicos110: l[5], cartao: l[6], cdc: l[7], consorcio: mC[nf] || 0, conecta: l[9], plano: l[10], 
             totalPts: tb, pontosRanking: tb, crescimentoDesempate: mCD[nf] || 0, pmtEntregues, 
-            vendaRemota: vR, venda3p: v3, ippProj: mI[nf] || 0, fppElegivel: mF[nf] ? mF[nf].elegivel : false, cobrancaCdc: mF[nf] ? mF[nf].pct : 0, metaFaturamento: mFt[nf] || 0 
+            vendaRemota: vR, venda3p: v3, ippProj: mI[nf] || 0, fppElegivel: mF[nf] ? mF[nf].elegivel : false, cobrancaCdc: mF[nf] ? mF[nf].pct : 0, metaFaturamento: mFt[nf] || 0, pula15: PULA15_LOJA[limparChave(nf)] || null 
         });
     }
     fs.sort((a, b) => b.pontosRanking !== a.pontosRanking ? b.pontosRanking - a.pontosRanking : b.crescimentoDesempate - a.crescimentoDesempate);
@@ -4412,6 +4510,7 @@ async function carregarDados(t = 3) {
     }
 }
 carregarDados();
+carregarPula15();
 
 function toggleShareMenu() { document.getElementById('shareMenu').classList.toggle('show'); }
 
